@@ -73,7 +73,7 @@ private fun StudioApp() {
             try {
                 status = "Шаг 1/4 · Подготовка исходного видео…"
                 val input = withContext(Dispatchers.IO) {
-                    val file = File(context.cacheDir, "shohin_source_\${System.currentTimeMillis()}.mp4")
+                    val file = File(context.cacheDir, "shohin_source_${System.currentTimeMillis()}.mp4")
                     context.contentResolver.openInputStream(sourceUri).use { inputStream ->
                         requireNotNull(inputStream) { "Не удалось открыть исходный файл" }
                         file.outputStream().use { output -> inputStream.copyTo(output) }
@@ -89,18 +89,18 @@ private fun StudioApp() {
                 require(edl.segments.isNotEmpty()) { "Не удалось построить монтажный план" }
                 status = "Шаг 4/4 · FFmpeg собирает MP4 на телефоне…"
                 val rendered = withContext(Dispatchers.IO) {
-                    val out = File(context.cacheDir, "SHOHIN_\${System.currentTimeMillis()}.mp4")
+                    val out = File(context.cacheDir, "SHOHIN_${System.currentTimeMillis()}.mp4")
                     FfmpegRenderEngine().render(input, out, edl, analysis.hasAudio)
                     out
                 }
                 status = "Сохраняем готовое видео в галерею…"
                 val saved = withContext(Dispatchers.IO) { saveToGallery(context.contentResolver, rendered) }
                 outputUri = saved
-                status = "Готово! Извлечено кадров: \${analysis.frameCount}. Размер: \${analysis.width}×\${analysis.height}. Сегментов: \${edl.segments.size}. Видео сохранено в Movies/SHOHIN Studio."
+                status = "Готово! Извлечено кадров: ${analysis.frameCount}. Размер: ${analysis.width}×${analysis.height}. Сегментов: ${edl.segments.size}. Видео сохранено в Movies/SHOHIN Studio."
                 input.delete()
                 rendered.delete()
             } catch (error: Exception) {
-                status = "Не удалось завершить монтаж: \${error.message ?: "неизвестная ошибка"}"
+                status = "Не удалось завершить монтаж: ${error.message ?: "неизвестная ошибка"}"
             } finally {
                 busy = false
             }
