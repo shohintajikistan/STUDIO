@@ -25,14 +25,14 @@ class VideoAnalyzer(private val context: Context) {
                 ?.toLongOrNull()?.coerceAtLeast(1L) ?: error("Не удалось прочитать длительность видео")
             val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)?.equals("yes", true) == true
+            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)!= null
             val stepMs = max(1_500L, duration / 100L)
             val scenes = mutableListOf<SceneCandidate>()
             var previous: Bitmap? = null
             var timeMs = 0L
             var index = 0
             while (timeMs < duration && index < 120) {
-                val frame = retriever.getFrameAtTime(timeMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val frame = retriever.getFrameAtTime(timeMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST)
                 if (frame != null) {
                     val features = inspect(frame, previous)
                     val start = max(0L, timeMs - stepMs / 2)
