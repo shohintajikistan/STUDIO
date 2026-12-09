@@ -1,12 +1,8 @@
 package com.shohin.studio.editing
 
-import kotlin.math.max
 import kotlin.math.min
 
-/**
- * Platform-neutral edit decision list (EDL).
- * This is the stable contract between analysis, the director and the renderer.
- */
+/** Stable edit decision list contract shared by analysis, director and renderer. */
 data class SceneCandidate(
     val id: String,
     val sourceStartMs: Long,
@@ -21,14 +17,12 @@ data class SceneCandidate(
 ) {
     val durationMs: Long get() = (sourceEndMs - sourceStartMs).coerceAtLeast(0L)
     val score: Float
-        get() = (
-            visualInterest.coerceIn(0f, 1f) * 0.28f +
+        get() = visualInterest.coerceIn(0f, 1f) * 0.28f +
             motion.coerceIn(0f, 1f) * 0.16f +
             speechEnergy.coerceIn(0f, 1f) * 0.12f +
             emotion.coerceIn(0f, 1f) * 0.20f +
             sharpness.coerceIn(0f, 1f) * 0.10f +
             analysisConfidence.coerceIn(0f, 1f) * 0.14f
-        )
 }
 
 data class EditSegment(
@@ -64,9 +58,9 @@ data class DirectorRequest(
 )
 
 /**
- * First deterministic planner. It produces a real EDL from measured scene features.
- * Later the on-device LLM will interpret free-form prompts and provide structured
- * constraints; this class remains the safety/validation layer.
+ * Deterministic first-stage planner based on scene-analysis features.
+ * The on-device LLM will later interpret free-form intent; this planner remains
+ * the EDL validator and predictable fallback.
  */
 object SmartEditPlanner {
     fun plan(scenes: List<SceneCandidate>, request: DirectorRequest): EditDecisionList {
@@ -86,20 +80,19 @@ object SmartEditPlanner {
                 (if (request.preferEmotion) scene.emotion.coerceIn(0f, 1f) * 0.20f else 0f) +
                 (if (request.preferAction) scene.motion.coerceIn(0f, 1f) * 0.20f else 0f)
         }
-
         val paceFactor = when (request.pace) {
             EditPace.CALM -> 1.35f
             EditPace.BALANCED -> 1f
             EditPace.FAST -> 0.68f
             EditPace.CINEMATIC -> 1.12f
         }
-        val target = request.targetDurationMs.coerceIn(5_000L, 180_000L)
         val averageShot = when (request.pace) {
             EditPace.CALM -> 5_500L
             EditPace.BALANCED -> 3_800L
             EditPace.FAST -> 2_400L
             EditPace.CINEMATIC -> 4_800L
         }
+        val target = request.targetDurationMs.coerceIn(5_000L, 180_000L)
         val selected = mutableListOf<Pair<SceneCandidate, Long>>()
         var remaining = target
         for (scene in ranked) {
@@ -112,45 +105,37 @@ object SmartEditPlanner {
             }
         }
 
-        // Open with the strongest available moment, then return to chronological order.
+        // Put the strongest scene first, then preserve chronology for the remaining story.
         val strongest = selected.maxByOrNull { it.first.score }
-        val chronological = selected.sortedBy { it.first.sourceStartMs }.toMutableList()
+        val ordered = selected.sortedBy { it.first.sourceStartMs }.toMutableList()
         if (strongest != null) {
-            chronological.remove(strongest)
-            chronological.add(0, strongest)
+            ordered.remove(strongest)
+            ordered.add(0, strongest)
         }
 
         var cursor = 0L
-        val segments = chronological.map { (scene, duration) ->
+        val segments = ordered.map { (scene, duration) ->
             val sourceStart = scene.sourceStartMs
             val sourceEnd = min(scene.sourceEndMs, sourceStart + duration)
-            val segment = EditSegment(
+            EditSegment(
                 sceneId = scene.id,
                 sourceStartMs = sourceStart,
                 sourceEndMs = sourceEnd,
                 timelineStartMs = cursor,
                 timelineEndMs = cursor + (sourceEnd - sourceStart),
                 reason = "Оценка интереса: ${"%.2f".format(java.util.Locale.US, scene.score)}"
-            )
-            cursor = segment.timelineEndMs
-            segment
+            ).also { cursor = it.timelineEndMs }
         }
-
         return EditDecisionList(
             title = "Монтаж по заданию",
             prompt = request.prompt,
             targetDurationMs = target,
             segments = segments,
-            notes = listOf("Черновой план построен по метрикам сцен; AI Director уточнит смысл и последовательность после локального анализа.")
+            notes = listOf("Черновой план построен по метрикам сцен. Смысловой анализ AI Director подключается следующим этапом.")
         )
     }
 
-    /** Applies a simple, transparent revision command to an existing EDL. */
-    fun revise(
-        current: EditDecisionList,
-        scenes: List<SceneCandidate>,
-        instruction: String
-    ): EditDecisionList {
+    fun revise(current: EditDecisionList, scenes: List<SceneCandidate>, instruction: String): EditDecisionList {
         val text = instruction.lowercase()
         val fast = listOf("быстр", "динамич", "темп").any(text::contains)
         val calm = listOf("медлен", "спокой", "плавн").any(text::contains)
@@ -160,7 +145,6 @@ object SmartEditPlanner {
         val target = Regex("(\\d{1,3})\\s*(секунд|сек|s)\\b").find(text)
             ?.groupValues?.get(1)?.toLongOrNull()?.times(1000L)
             ?: current.targetDurationMs
-
         val request = DirectorRequest(
             prompt = current.prompt + "\nПравка: " + instruction,
             targetDurationMs = target,
@@ -171,7 +155,7 @@ object SmartEditPlanner {
             },
             preferEmotion = emotional,
             preferAction = action,
-            removeLowInterest = removeBoring || true
+            removeLowInterest = removeBoring
         )
         val revised = plan(scenes, request)
         return revised.copy(
