@@ -9,7 +9,7 @@ import java.net.URL
  * media from streaming pages, bypass DRM, authentication, or access controls.
  */
 object DirectVideoUrlImporter {
-    fun download(urlText: String, cacheDir: File, onProgress: (Long, Long) -> Unit = { _, _ -> }): File {
+    fun download(urlText: String, cacheDir: File, onProgress: (Long, Long) -> Unit = { _, _ -> Unit }): File {
         val parsed = URL(urlText.trim())
         require(parsed.protocol.equals("https", ignoreCase = true)) {
             "Разрешены только прямые HTTPS-ссылки."
