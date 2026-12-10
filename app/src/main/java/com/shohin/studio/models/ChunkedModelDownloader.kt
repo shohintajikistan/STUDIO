@@ -9,11 +9,15 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * Verified, resumable-by-chunk model downloader.
+ * Verified, resumable model downloader.
  *
- * A manifest must be shipped by the app with pinned HTTPS URL, byte size,
+ * Model manifests must be bundled with the app and pin HTTPS URL, byte size,
  * full SHA-256, license metadata and per-chunk SHA-256 values. Never trust
- * a model URL or checksum supplied by an untrusted remote response.
+ * URLs or checksums supplied by an untrusted remote response.
+ *
+ * Each chunk is small (4 MiB by default) and an interrupted chunk is resumed
+ * with HTTP Range on the next attempt. This supports large models (including
+ * multi-gigabyte files) without restarting a whole download after a disconnect.
  */
 data class ModelDownloadManifest(
     val modelId: String,
@@ -21,16 +25,19 @@ data class ModelDownloadManifest(
     val downloadUrl: String,
     val totalBytes: Long,
     val sha256: String,
-    val chunkSizeBytes: Long = 50L * 1024L * 1024L,
+    val chunkSizeBytes: Long = 4L * 1024L * 1024L,
     val chunkSha256: List<String>,
     val licenseName: String,
     val licenseUrl: String
 ) {
     init {
+        require(modelId.matches(Regex("[A-Za-z0-9._-]+"))) { "Invalid model ID." }
+        require(version.isNotBlank())
         require(downloadUrl.startsWith("https://")) { "Only HTTPS model sources are allowed." }
         require(totalBytes > 0L)
-        require(chunkSizeBytes in (1L..(50L * 1024L * 1024L)))
+        require(chunkSizeBytes in (256L * 1024L..(16L * 1024L * 1024L)))
         require(sha256.matches(Regex("[a-fA-F0-9]{64}")))
+        require(licenseName.isNotBlank() && licenseUrl.startsWith("https://"))
         val expectedChunks = ((totalBytes + chunkSizeBytes - 1L) / chunkSizeBytes).toInt()
         require(chunkSha256.size == expectedChunks)
         require(chunkSha256.all { it.matches(Regex("[a-fA-F0-9]{64}")) })
@@ -43,7 +50,8 @@ data class ModelDownloadProgress(
     val completedChunks: Int,
     val totalChunks: Int
 ) {
-    val fraction: Float get() = (completedBytes.toFloat() / totalBytes.coerceAtLeast(1L)).coerceIn(0f, 1f)
+    val fraction: Float
+        get() = (completedBytes.toFloat() / totalBytes.coerceAtLeast(1L)).coerceIn(0f, 1f)
 }
 
 class ChunkedModelDownloader(
@@ -55,26 +63,39 @@ class ChunkedModelDownloader(
         modelsDirectory: File,
         onProgress: (ModelDownloadProgress) -> Unit = {}
     ): File = withContext(Dispatchers.IO) {
+        require(modelsDirectory.exists() || modelsDirectory.mkdirs()) {
+            "Cannot create models directory"
+        }
         val workDir = File(modelsDirectory, ".${manifest.modelId}-${manifest.version}.parts")
         if (!workDir.exists() && !workDir.mkdirs()) error("Cannot create model staging directory")
+
         val totalChunks = manifest.chunkSha256.size
         var doneBytes = 0L
         var doneChunks = 0
 
         for (index in 0 until totalChunks) {
-            val start = index * manifest.chunkSizeBytes
+            val start = index.toLong() * manifest.chunkSizeBytes
             val expectedLength = minOf(manifest.chunkSizeBytes, manifest.totalBytes - start)
             val part = File(workDir, "part-%05d.bin".format(index))
             val validExisting = part.isFile && part.length() == expectedLength &&
                 sha256(part).equals(manifest.chunkSha256[index], ignoreCase = true)
+
             if (!validExisting) {
-                part.delete()
-                downloadRange(manifest.downloadUrl, start, start + expectedLength - 1L, part)
-                require(part.length() == expectedLength) { "Chunk ${index + 1} has an unexpected size" }
+                if (part.exists() && part.length() > expectedLength) part.delete()
+                downloadRangeResumable(
+                    manifest.downloadUrl,
+                    start,
+                    expectedLength,
+                    part
+                )
+                require(part.length() == expectedLength) {
+                    "Chunk ${index + 1} has an unexpected size"
+                }
                 require(sha256(part).equals(manifest.chunkSha256[index], ignoreCase = true)) {
-                    "Chunk ${index + 1} failed SHA-256 verification"
+                    "Chunk ${index + 1} failed SHA-256 verification. Retry the download."
                 }
             }
+
             doneBytes += expectedLength
             doneChunks++
             onProgress(ModelDownloadProgress(doneBytes, manifest.totalBytes, doneChunks, totalChunks))
@@ -96,6 +117,7 @@ class ChunkedModelDownloader(
             }
             output.fd.sync()
         }
+
         require(temporary.length() == manifest.totalBytes) { "Assembled model size mismatch" }
         require(sha256(temporary).equals(manifest.sha256, ignoreCase = true)) {
             "Final model failed SHA-256 verification"
@@ -106,23 +128,57 @@ class ChunkedModelDownloader(
         finalFile
     }
 
-    private fun downloadRange(url: String, start: Long, end: Long, destination: File) {
+    /**
+     * Resume an incomplete chunk from its current byte length. If the process
+     * or connection stops, the partial file is intentionally kept for retry.
+     */
+    private fun downloadRangeResumable(
+        url: String,
+        chunkStart: Long,
+        expectedLength: Long,
+        destination: File
+    ) {
+        val chunkEnd = chunkStart + expectedLength - 1L
+        var existing = if (destination.isFile) destination.length() else 0L
+        if (existing >= expectedLength) {
+            if (existing == expectedLength) return
+            destination.delete()
+            existing = 0L
+        }
+
+        val requestStart = chunkStart + existing
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             requestMethod = "GET"
-            setRequestProperty("Range", "bytes=$start-$end")
+            setRequestProperty("Range", "bytes=$requestStart-$chunkEnd")
             setRequestProperty("Accept-Encoding", "identity")
         }
+
         try {
             val code = connection.responseCode
             require(code == HttpURLConnection.HTTP_PARTIAL) {
                 "Model host must support HTTP Range (expected 206, got $code)"
             }
             val contentRange = connection.getHeaderField("Content-Range") ?: ""
-            require(contentRange.startsWith("bytes $start-$end/")) { "Unexpected Content-Range: $contentRange" }
-            connection.inputStream.use { input ->
-                destination.outputStream().use { output -> input.copyTo(output) }
+            require(contentRange.startsWith("bytes $requestStart-$chunkEnd/")) {
+                "Unexpected Content-Range: $contentRange"
+            }
+
+            RandomAccessFile(destination, "rw").use { output ->
+                output.seek(existing)
+                connection.inputStream.use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+                output.fd.sync()
+            }
+            require(destination.length() == expectedLength) {
+                "Incomplete chunk received; retry to resume from the last byte"
             }
         } finally {
             connection.disconnect()
