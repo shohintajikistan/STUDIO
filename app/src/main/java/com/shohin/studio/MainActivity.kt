@@ -3,6 +3,7 @@ package com.shohin.studio
 import android.content.ContentValues
 import android.net.Uri
 import android.os.Bundle
+import android.os.StatFs
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,6 +28,7 @@ import com.shohin.studio.editing.FfmpegRenderEngine
 import com.shohin.studio.editing.PromptInterpreter
 import com.shohin.studio.editing.SmartEditPlanner
 import com.shohin.studio.editing.VideoAnalyzer
+import com.shohin.studio.media.DirectVideoUrlImporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,6 +53,7 @@ private fun StudioApp() {
     var page by remember { mutableIntStateOf(0) }
     var selectedVideo by remember { mutableStateOf<Uri?>(null) }
     var videoName by remember { mutableStateOf("") }
+    var videoUrl by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("Создай динамичный ролик на 40 секунд. Начни с сильного момента, убери скучные паузы.") }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Выбери видео, чтобы начать монтаж.") }
@@ -61,6 +64,27 @@ private fun StudioApp() {
             videoName = uri.lastPathSegment ?: "Видео выбрано"
             outputUri = null
             status = "Видео выбрано. Напиши задание и запусти AI-монтаж."
+        }
+    }
+
+    fun importVideoLink() {
+        if (busy || videoUrl.isBlank()) return
+        busy = true
+        outputUri = null
+        scope.launch {
+            try {
+                status = "Проверяем прямую HTTPS-ссылку и загружаем видео…"
+                val file = withContext(Dispatchers.IO) {
+                    DirectVideoUrlImporter.download(videoUrl, context.cacheDir)
+                }
+                selectedVideo = Uri.fromFile(file)
+                videoName = file.name
+                status = "Видео загружено. Можно запускать локальный AI-монтаж."
+            } catch (error: Exception) {
+                status = "Не удалось получить видео: ${error.message ?: "ошибка загрузки"}"
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -116,7 +140,7 @@ private fun StudioApp() {
             }
         }) { padding ->
             when (page) {
-                0 -> StudioHome(Modifier.padding(padding), videoName, prompt, { prompt = it }, busy, status, outputUri, { picker.launch(arrayOf("video/*")) }, { startEditing() })
+                0 -> StudioHome(Modifier.padding(padding), videoName, videoUrl, { videoUrl = it }, prompt, { prompt = it }, busy, status, outputUri, { picker.launch(arrayOf("video/*")) }, { importVideoLink() }, { startEditing() })
                 1 -> ModelsPage(Modifier.padding(padding))
                 else -> EnginesPage(Modifier.padding(padding))
             }
@@ -148,8 +172,8 @@ private fun saveToGallery(resolver: android.content.ContentResolver, file: File)
 
 @Composable
 private fun StudioHome(
-    modifier: Modifier, videoName: String, prompt: String, onPrompt: (String) -> Unit,
-    busy: Boolean, status: String, outputUri: Uri?, onPick: () -> Unit, onRun: () -> Unit
+    modifier: Modifier, videoName: String, videoUrl: String, onVideoUrl: (String) -> Unit, prompt: String, onPrompt: (String) -> Unit,
+    busy: Boolean, status: String, outputUri: Uri?, onPick: () -> Unit, onImportLink: () -> Unit, onRun: () -> Unit
 ) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("SHOHIN", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
@@ -165,6 +189,21 @@ private fun StudioHome(
                 Spacer(Modifier.height(14.dp))
                 OutlinedButton(onClick = onPick, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Выбрать видео")
+                }
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(16.dp)) {
+                Text("ИМПОРТ ПО ССЫЛКЕ", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("Только прямые HTTPS-ссылки на видеофайлы. Страницы стриминговых сайтов, DRM и закрытые потоки не извлекаются.", color = Muted, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(value = videoUrl, onValueChange = onVideoUrl, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    placeholder = { Text("https://site.com/video.mp4") }, shape = RoundedCornerShape(12.dp))
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onImportLink, enabled = !busy && videoUrl.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Link, null); Spacer(Modifier.width(8.dp)); Text("Загрузить видео по ссылке")
                 }
             }
         }
@@ -201,34 +240,96 @@ private fun StudioHome(
 
 @Composable
 private fun ModelsPage(modifier: Modifier) {
-    val models = listOf("AI Director" to "Локальная языковая модель • GGUF", "Speech Intelligence" to "Распознавание речи • Whisper", "Vision" to "Локальный анализ изображения", "Subtitle Engine" to "Тайминг и субтитры")
+    val context = LocalContext.current
+    var refresh by remember { mutableIntStateOf(0) }
+    val modelDir = remember { File(context.filesDir, "AI_MODELS").apply { mkdirs() } }
+    val storage = remember(refresh) {
+        val installed = modelDir.walkTopDown().filter { it.isFile && it.extension == "model" }.toList()
+        val partial = modelDir.walkTopDown().filter { it.isFile && (it.name.endsWith(".bin") || it.name.endsWith(".assembling")) }.toList()
+        val stat = StatFs(context.filesDir.absolutePath)
+        Triple(installed, partial, stat.availableBytes)
+    }
+    val installedBytes = storage.first.sumOf { it.length() }
+    val partialBytes = storage.second.sumOf { it.length() }
+    val availableBytes = storage.third
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("AI MODELS", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
-        Text("Менеджер локальных моделей", color = Muted)
-        Spacer(Modifier.height(12.dp))
+        Text("Хранилище и менеджер локальных моделей", color = Muted)
+        Spacer(Modifier.height(14.dp))
         Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(16.dp)) {
-                Icon(Icons.Default.CloudDownload, tint = Accent, contentDescription = null)
+                Text("ПАМЯТЬ ТЕЛЕФОНА", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                StorageRow("Установленные модели", formatBytes(installedBytes))
+                StorageRow("Незавершённые загрузки", formatBytes(partialBytes))
+                StorageRow("Свободно во внутренней памяти", formatBytes(availableBytes))
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { (installedBytes.toFloat() / (installedBytes + availableBytes).coerceAtLeast(1L)).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                if (availableBytes < 2L * 1024L * 1024L * 1024L) {
+                    Text("Внимание: свободно меньше 2 ГБ. Перед загрузкой большой модели освободите место.", color = Color(0xFFFFC46B), fontSize = 12.sp)
+                } else {
+                    Text("Свободного места сейчас достаточно для файла до 2 ГБ. Перед каждой загрузкой размер будет проверяться повторно.", color = Color(0xFF8DE0A7), fontSize = 12.sp)
+                }
+                Text("Папка: внутренняя память приложения / AI_MODELS", color = Muted, fontSize = 10.sp)
                 Spacer(Modifier.height(8.dp))
-                Text("Загрузка частями 40–50 МБ", fontWeight = FontWeight.Bold)
-                Text("Пауза, продолжение, проверка SHA-256 и повтор только повреждённых частей.", color = Muted, fontSize = 12.sp)
+                OutlinedButton(onClick = { refresh++ }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(8.dp)); Text("Обновить данные хранилища")
+                }
             }
         }
-        Spacer(Modifier.height(16.dp))
-        models.forEach { (name, detail) ->
-            Card(Modifier.fillMaxWidth().padding(bottom = 10.dp), colors = CardDefaults.cardColors(containerColor = Panel)) {
-                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Memory, tint = Accent, contentDescription = null)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(name, fontWeight = FontWeight.Bold)
-                        Text(detail, color = Muted, fontSize = 11.sp)
-                        Text("Модель пока не подключена", color = Color(0xFFFFC46B), fontSize = 10.sp)
+        Spacer(Modifier.height(14.dp))
+        Text("УСТАНОВЛЕННЫЕ МОДЕЛИ", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        if (storage.first.isEmpty()) {
+            Text("Пока нет установленных моделей.", color = Muted, modifier = Modifier.padding(vertical = 12.dp))
+        } else {
+            storage.first.forEach { file ->
+                Card(Modifier.fillMaxWidth().padding(bottom = 8.dp), colors = CardDefaults.cardColors(containerColor = Panel)) {
+                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Memory, tint = Accent, contentDescription = null)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(file.name, fontWeight = FontWeight.Bold)
+                            Text(formatBytes(file.length()), color = Muted, fontSize = 11.sp)
+                        }
+                        Icon(Icons.Default.CheckCircle, tint = Color(0xFF8DE0A7), contentDescription = "Установлена")
                     }
                 }
             }
         }
+        Spacer(Modifier.height(8.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(14.dp)) {
+                Icon(Icons.Default.CloudDownload, tint = Accent, contentDescription = null)
+                Spacer(Modifier.height(6.dp))
+                Text("Загрузка с продолжением", fontWeight = FontWeight.Bold)
+                Text("Загрузчик поддерживает части по 4 МБ, продолжение после обрыва и проверку SHA-256. Каталог с официальными ссылками, лицензиями и контрольными суммами ещё подключается; фиктивные кнопки скачивания не показываем.", color = Muted, fontSize = 11.sp)
+            }
+        }
     }
+}
+
+@Composable
+private fun StorageRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, color = Muted, fontSize = 12.sp)
+        Text(value, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes Б"
+    val units = listOf("КБ", "МБ", "ГБ", "ТБ")
+    var value = bytes.toDouble()
+    var unit = -1
+    while (value >= 1024.0 && unit < units.lastIndex) {
+        value /= 1024.0
+        unit++
+    }
+    return String.format(java.util.Locale.US, "%.1f %s", value, units[unit])
 }
 
 @Composable
